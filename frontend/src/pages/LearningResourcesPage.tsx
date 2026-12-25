@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Alert, Button, DatePicker, Dropdown, Input, InputNumber, List, Modal, Popconfirm, Radio, Select, Space, Switch, Table, Tag, Tooltip, Typography, Upload, message } from 'antd'
+import { Alert, Button, DatePicker, Dropdown, Input, InputNumber, List, Modal, Popconfirm, Progress, Radio, Select, Space, Switch, Table, Tag, Tooltip, Typography, Upload, message } from 'antd'
 import { ArrowLeftOutlined, ClearOutlined, DeleteOutlined, DownOutlined, EditOutlined, ExclamationCircleOutlined, FileSearchOutlined, FolderOpenOutlined, MinusCircleOutlined, PauseCircleOutlined, PlayCircleOutlined, PlusOutlined, ReloadOutlined, SyncOutlined, UploadOutlined } from '@ant-design/icons'
 import { useAuthStore } from '@/store/authStore'
 import type { Dayjs } from 'dayjs'
 import {
   deleteAllImportedLearningResources,
   cleanupDuplicateLearningResources,
-  cleanupInvalidLearningResources,
+  getActiveLearningInvalidCleanup,
+  getLearningInvalidCleanupStatus,
   deleteLearningAutomationTask,
   deleteLearningResource,
   getDuplicateLearningResources,
@@ -23,6 +24,8 @@ import {
   previewLearningImport,
   retryLearningResource,
   retryLearningAutomationTask,
+  startLearningInvalidCleanup,
+  stopLearningInvalidCleanup,
   createLearningAutomationTask,
   pauseLearningAutomationSupplement,
   previewLearningAutomationSupplement,
@@ -43,6 +46,7 @@ import type {
   LearningAutomationSupplementRun,
   LearningDuplicateListResponse,
   LearningImportPreview,
+  LearningInvalidCleanupTask,
   LearningResource,
 } from '@/types/learningResources'
 import LearningResourceSheet from '@/components/learning/LearningResourceSheet'
@@ -87,6 +91,17 @@ const getRequestErrorMessage = (error: unknown, fallback: string) => {
     if (typeof detail === 'string') return detail
   }
   return fallback
+}
+
+const cleanupTaskActiveStatuses = new Set(['queued', 'running', 'stopping'])
+const cleanupTaskPhaseLabels: Record<string, string> = {
+  queued: '排队中',
+  preparing: '准备扫描',
+  checking_links: '检测分享链接',
+  deleting: '清理失效记录',
+  completed: '已完成',
+  failed: '失败',
+  stopped: '已停止',
 }
 
 const learningLogStageLabels: Record<string, string> = {
@@ -180,7 +195,8 @@ const LearningResourcesPage = () => {
   const [editingId, setEditingId] = useState<number | null>(null)
   const [editDraft, setEditDraft] = useState({ display_title: '', category: '', tags: '', share_url: '' })
   const [deletingAll, setDeletingAll] = useState(false)
-  const [invalidCleanupLoading, setInvalidCleanupLoading] = useState(false)
+  const [invalidCleanupTask, setInvalidCleanupTask] = useState<LearningInvalidCleanupTask | null>(null)
+  const cleanupCompletionHandledRef = useRef<string | null>(null)
   const [importPreview, setImportPreview] = useState<LearningImportPreview | null>(null)
   const [importMode, setImportMode] = useState<'direct' | 'transfer' | 'collect'>('direct')
   const [importAccountId, setImportAccountId] = useState<number | undefined>(undefined)
@@ -300,6 +316,59 @@ const LearningResourcesPage = () => {
     loadMoreRequestedRef.current = false
     setPage(1)
   }, [load, page])
+
+  const applyInvalidCleanupTask = useCallback(async (nextTask: LearningInvalidCleanupTask) => {
+    setInvalidCleanupTask(nextTask)
+    if (!['completed', 'failed', 'stopped'].includes(nextTask.status)) return
+    if (cleanupCompletionHandledRef.current === nextTask.task_id) return
+
+    cleanupCompletionHandledRef.current = nextTask.task_id
+    if (nextTask.status === 'completed') {
+      const uncertainMessage = nextTask.uncertain_links > 0 ? `，${nextTask.uncertain_links} 条链接未能确认` : ''
+      const skippedMessage = nextTask.skipped_resources > 0 ? `，${nextTask.skipped_resources} 条因处理冲突保留` : ''
+      if (nextTask.deleted_resources > 0) {
+        message.success(`清理完成：删除 ${nextTask.deleted_resources} 条失效/失败资料${skippedMessage}${uncertainMessage}`)
+      } else {
+        message.info(`清理完成：没有需要删除的资料${uncertainMessage}`)
+      }
+      await refreshFirstPage()
+    } else if (nextTask.status === 'stopped') {
+      message.info('清理任务已停止，未提交本轮删除结果')
+    } else {
+      message.error(nextTask.error || '清理任务失败')
+    }
+  }, [refreshFirstPage])
+
+  useEffect(() => {
+    if (!isAdmin) return undefined
+    getActiveLearningInvalidCleanup()
+      .then((task) => {
+        cleanupCompletionHandledRef.current = null
+        setInvalidCleanupTask(task)
+      })
+      .catch(() => undefined)
+    return undefined
+  }, [isAdmin])
+
+  const invalidCleanupTaskId = invalidCleanupTask?.task_id
+  const invalidCleanupTaskStatus = invalidCleanupTask?.status
+
+  useEffect(() => {
+    if (!invalidCleanupTaskId || !cleanupTaskActiveStatuses.has(invalidCleanupTaskStatus || '')) return undefined
+    const poll = async () => {
+      try {
+        const nextTask = await getLearningInvalidCleanupStatus(invalidCleanupTaskId)
+        await applyInvalidCleanupTask(nextTask)
+      } catch (pollError: unknown) {
+        if ((pollError as { response?: { status?: number } })?.response?.status !== 404) {
+          console.error('get learning cleanup task status failed', pollError)
+        }
+      }
+    }
+    void poll()
+    const timer = window.setInterval(() => void poll(), 1500)
+    return () => window.clearInterval(timer)
+  }, [applyInvalidCleanupTask, invalidCleanupTaskId, invalidCleanupTaskStatus])
 
   const handleLoadMore = useCallback(() => {
     if (loading || loadMoreRequestedRef.current || resources.length >= resourceTotal) return
@@ -743,29 +812,31 @@ const LearningResourcesPage = () => {
   const confirmCleanupInvalid = () => {
     Modal.confirm({
       title: '清理失效和分享失败资料？',
-      content: '系统会实时检测当前公开分享，只删除明确失效或明确分享失败的系统记录；网络异常、限流和仍在处理中的资料会保留。此操作不删除网盘远端文件。',
+      content: '系统将在后台实时检测公开分享，只删除明确失效或明确分享失败的系统记录；网络异常、限流和仍在处理中的资料会保留。此操作不删除网盘远端文件。',
       okText: '开始清理',
       cancelText: '取消',
       okButtonProps: { danger: true },
       onOk: async () => {
-        setInvalidCleanupLoading(true)
         try {
-          const result = await cleanupInvalidLearningResources()
-          const skippedMessage = result.skipped_resources > 0 ? `，${result.skipped_resources} 条因仍在处理或异常保留` : ''
-          const uncertainMessage = result.uncertain_links > 0 ? `，${result.uncertain_links} 条链接未能确认` : ''
-          if (result.deleted_resources > 0) {
-            message.success(`已清理 ${result.deleted_resources} 条失效/失败资料${skippedMessage}${uncertainMessage}`)
-          } else {
-            message.info(`没有需要清理的资料${uncertainMessage}`)
-          }
-          await refreshFirstPage()
+          cleanupCompletionHandledRef.current = null
+          const task = await startLearningInvalidCleanup()
+          setInvalidCleanupTask(task)
+          message.info(task.reused_existing ? '清理任务已在后台执行中' : '清理任务已开始，可在页面查看进度')
         } catch (cleanupError: unknown) {
           message.error(getRequestErrorMessage(cleanupError, '清理失效资料失败'))
-        } finally {
-          setInvalidCleanupLoading(false)
         }
       },
     })
+  }
+
+  const handleStopInvalidCleanup = async () => {
+    if (!invalidCleanupTaskId) return
+    try {
+      const task = await stopLearningInvalidCleanup(invalidCleanupTaskId)
+      setInvalidCleanupTask(task)
+    } catch (stopError: unknown) {
+      message.error(getRequestErrorMessage(stopError, '停止清理任务失败'))
+    }
   }
 
   const handleRetry = async (item: LearningResource) => {
@@ -792,7 +863,7 @@ const LearningResourcesPage = () => {
   const batchOperationItems = [
     { key: 'duplicates', icon: <FileSearchOutlined />, label: '查找重复资料' },
     { type: 'divider' as const },
-    { key: 'cleanup-invalid', icon: <ClearOutlined />, label: '清理失效/失败资料', danger: true, disabled: invalidCleanupLoading },
+    { key: 'cleanup-invalid', icon: <ClearOutlined />, label: '清理失效/失败资料', danger: true, disabled: cleanupTaskActiveStatuses.has(invalidCleanupTaskStatus || '') },
     { key: 'delete-imported', icon: <DeleteOutlined />, label: '删除全部导入', danger: true, disabled: deletingAll },
   ]
 
@@ -1074,6 +1145,29 @@ const LearningResourcesPage = () => {
 
       {error ? <Alert className="learning-alert" type="error" showIcon message={error} action={<Button onClick={() => void refreshFirstPage()}>重试</Button>} /> : null}
 
+      {isAdmin && invalidCleanupTask ? (
+        <Alert
+          className="learning-alert"
+          type={invalidCleanupTask.status === 'failed' ? 'error' : invalidCleanupTask.status === 'completed' ? 'success' : 'info'}
+          showIcon
+          closable={!cleanupTaskActiveStatuses.has(invalidCleanupTask.status)}
+          onClose={() => setInvalidCleanupTask(null)}
+          message={`失效资料清理：${cleanupTaskPhaseLabels[invalidCleanupTask.current_phase] || invalidCleanupTask.current_phase}`}
+          description={(
+            <Space direction="vertical" size={4} style={{ width: '100%' }}>
+              <Progress percent={Math.min(100, Math.max(0, invalidCleanupTask.progress))} status={invalidCleanupTask.status === 'failed' ? 'exception' : invalidCleanupTask.status === 'completed' ? 'success' : 'active'} />
+              <Text type="secondary">
+                已检测 {invalidCleanupTask.checked_links}/{invalidCleanupTask.total_links} 条链接
+                · 删除 {invalidCleanupTask.deleted_resources} 条
+                · 保留 {invalidCleanupTask.skipped_resources} 条
+              </Text>
+              {invalidCleanupTask.error ? <Text type="danger">{invalidCleanupTask.error}</Text> : null}
+            </Space>
+          )}
+          action={cleanupTaskActiveStatuses.has(invalidCleanupTask.status) && invalidCleanupTask.status !== 'stopping' ? <Button size="small" onClick={() => void handleStopInvalidCleanup()}>停止</Button> : undefined}
+        />
+      ) : null}
+
       <section className="learning-sheet">
         <div className="learning-sheet-toolbar">
           <div className="learning-sheet-tabs">
@@ -1096,7 +1190,7 @@ const LearningResourcesPage = () => {
             </Tooltip>
             {isAdmin ? (
               <Dropdown menu={{ items: batchOperationItems, onClick: handleBatchOperation }} placement="bottomRight" trigger={['click']}>
-                <Button icon={<DownOutlined />} loading={deletingAll || invalidCleanupLoading}>批量操作</Button>
+                <Button icon={<DownOutlined />} loading={deletingAll || cleanupTaskActiveStatuses.has(invalidCleanupTaskStatus || '')}>批量操作</Button>
               </Dropdown>
             ) : null}
           </Space>

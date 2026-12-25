@@ -35,7 +35,7 @@ from app.schemas.learning_resources import (
     LearningDuplicateCleanupRequest,
     LearningDuplicateCleanupResponse,
     LearningDuplicateListResponse,
-    LearningInvalidCleanupResponse,
+    LearningInvalidCleanupTaskResponse,
     LearningResourceListResponse,
     LearningResourceResponse,
     LearningResourceUpdateRequest,
@@ -45,7 +45,6 @@ from app.services.learning_resources import (
     count_admin_learning_items,
     count_public_learning_resources,
     cleanup_duplicate_learning_resources,
-    cleanup_invalid_learning_resources,
     delete_all_imported_learning_resources,
     delete_learning_resource,
     list_duplicate_learning_resources,
@@ -79,6 +78,12 @@ from app.services.pan_transfer import list_pan_transfer_directories
 from app.services.pan_transfer.providers import PanTransferProviderError
 from app.services.system_config_service import is_public_dashboard_enabled
 from app.models.models import LearningResourceItem, LearningResourceLink
+from app.services.learning_cleanup_runtime import (
+    get_active_cleanup_invalid_task,
+    get_cleanup_invalid_task_status,
+    request_cleanup_invalid_task_stop,
+    start_cleanup_invalid_task,
+)
 
 
 router = APIRouter(tags=["learning-resources"])
@@ -636,21 +641,63 @@ async def cleanup_duplicate_learning_resources_api(
 
 @router.post(
     "/api/admin/learning-resources/cleanup-invalid",
-    response_model=LearningInvalidCleanupResponse,
+    response_model=LearningInvalidCleanupTaskResponse,
     summary="清理失效和分享失败的学习资料",
 )
 async def cleanup_invalid_learning_resources_api(
-    db: Session = Depends(get_db),
     current_user: dict[str, Any] = Depends(get_admin_user),
-) -> LearningInvalidCleanupResponse:
+) -> LearningInvalidCleanupTaskResponse:
     del current_user
-    try:
-        result = await cleanup_invalid_learning_resources(db)
-        db.commit()
-        return LearningInvalidCleanupResponse(**result)
-    except ValueError as exc:
-        db.rollback()
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    task_status, created = start_cleanup_invalid_task()
+    task_status["reused_existing"] = not created
+    return LearningInvalidCleanupTaskResponse(**task_status)
+
+
+@router.get(
+    "/api/admin/learning-resources/cleanup-invalid/active",
+    response_model=LearningInvalidCleanupTaskResponse,
+    summary="获取正在运行的失效资料清理任务",
+)
+async def get_active_cleanup_invalid_task_api(
+    current_user: dict[str, Any] = Depends(get_admin_user),
+) -> LearningInvalidCleanupTaskResponse:
+    del current_user
+    task_status = get_active_cleanup_invalid_task()
+    if task_status is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="当前没有正在运行的清理任务")
+    return LearningInvalidCleanupTaskResponse(**task_status)
+
+
+@router.get(
+    "/api/admin/learning-resources/cleanup-invalid/tasks/{task_id}",
+    response_model=LearningInvalidCleanupTaskResponse,
+    summary="获取失效资料清理任务状态",
+)
+async def get_cleanup_invalid_task_api(
+    task_id: str,
+    current_user: dict[str, Any] = Depends(get_admin_user),
+) -> LearningInvalidCleanupTaskResponse:
+    del current_user
+    task_status = get_cleanup_invalid_task_status(task_id)
+    if task_status is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="清理任务不存在或已过期")
+    return LearningInvalidCleanupTaskResponse(**task_status)
+
+
+@router.post(
+    "/api/admin/learning-resources/cleanup-invalid/tasks/{task_id}/stop",
+    response_model=LearningInvalidCleanupTaskResponse,
+    summary="停止失效资料清理任务",
+)
+async def stop_cleanup_invalid_task_api(
+    task_id: str,
+    current_user: dict[str, Any] = Depends(get_admin_user),
+) -> LearningInvalidCleanupTaskResponse:
+    del current_user
+    task_status = request_cleanup_invalid_task_stop(task_id)
+    if task_status is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="清理任务不存在或已过期")
+    return LearningInvalidCleanupTaskResponse(**task_status)
 
 
 @router.delete(

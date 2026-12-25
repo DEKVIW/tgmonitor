@@ -132,14 +132,29 @@ export interface LearningDuplicateCleanupResult {
   failures: Array<{ resource_id?: number; error: string }>
 }
 
-export interface LearningInvalidCleanupResult {
+export interface LearningInvalidCleanupTask {
+  task_id: string
+  status: 'queued' | 'running' | 'stopping' | 'completed' | 'failed' | 'stopped' | string
+  progress: number
+  current_phase: string
+  total_resources: number
+  total_links: number
   checked_links: number
+  valid_links: number
   invalid_links: number
   uncertain_links: number
   failed_records: number
   deleted_resources: number
   skipped_resources: number
+  deletion_total: number
+  deletion_checked: number
   failures: Array<{ resource_id?: number; error: string }>
+  failure_count: number
+  error?: string | null
+  started_at?: string | null
+  updated_at?: string | null
+  completed_at?: string | null
+  reused_existing?: boolean
 }
 
 export interface LearningDirectory {

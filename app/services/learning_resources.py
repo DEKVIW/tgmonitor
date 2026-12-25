@@ -6,7 +6,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Iterable
+from typing import Any, Awaitable, Callable, Iterable
 
 from sqlalchemy import desc, or_
 from sqlalchemy.orm import Session
@@ -61,6 +61,10 @@ LEARNING_JOB_PAUSED = "paused"
 LEARNING_IMPORT_MODES = {"direct", "transfer", "collect"}
 MAX_IMPORT_ROWS = 5000
 MAX_LEARNING_PROCESS_LOGS_PER_TASK = 5000
+
+
+class LearningCleanupStopped(RuntimeError):
+    """Raised when an asynchronous invalid-resource cleanup is stopped safely."""
 
 
 @dataclass(frozen=True)
@@ -2314,9 +2318,23 @@ async def cleanup_duplicate_learning_resources(
     return result
 
 
-async def cleanup_invalid_learning_resources(session: Session) -> dict[str, Any]:
+async def cleanup_invalid_learning_resources(
+    session: Session,
+    *,
+    progress_callback: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
     """Remove records with explicit invalid shares or confirmed share failures."""
     ensure_runtime_storage_tables()
+
+    async def report_progress(**payload: Any) -> None:
+        if progress_callback is not None:
+            await progress_callback(payload)
+
+    def ensure_not_stopped() -> None:
+        if should_stop is not None and should_stop():
+            raise LearningCleanupStopped("清理任务已停止")
+
     resources = (
         session.query(LearningResourceItem)
         .filter(LearningResourceItem.status.in_([LEARNING_STATUS_FAILED, LEARNING_STATUS_PUBLISHED]))
@@ -2355,36 +2373,83 @@ async def cleanup_invalid_learning_resources(session: Session) -> dict[str, Any]
 
     unique_urls = list(dict.fromkeys(urls))
     validator = LinkValidator(use_history=False, enable_inflight=True)
-    results = await validator.check_multiple_links(unique_urls, max_concurrent=5) if unique_urls else []
-    invalid_urls = {
-        str(result.get("url") or "").strip()
-        for result in results
-        if str(result.get("status") or "").strip().lower() == STATUS_INVALID
-    }
-    uncertain_urls = {
-        str(result.get("url") or "").strip()
-        for result in results
-        if str(result.get("status") or "").strip().lower() != STATUS_INVALID
-        and not bool(result.get("is_valid"))
-    }
+    invalid_urls: set[str] = set()
+    uncertain_urls: set[str] = set()
     invalid_resource_ids: set[int] = set()
-    for resource_id, share_links in share_links_by_resource.items():
-        if share_links and {
-            str(link.share_url or "").strip() for link in share_links
-        }.issubset(invalid_urls):
-            invalid_resource_ids.add(resource_id)
+    cleanup_ids = sorted(failed_record_ids)
+    await report_progress(
+        phase="checking_links",
+        total_resources=len(resources),
+        total_links=len(unique_urls),
+        checked_links=0,
+        valid_links=0,
+        invalid_links=0,
+        uncertain_links=0,
+        failed_records=len(failed_record_ids),
+        deletion_total=len(cleanup_ids),
+        deletion_checked=0,
+    )
 
-    cleanup_ids = sorted(failed_record_ids | invalid_resource_ids)
+    async def on_link_progress(checked: int, total: int, valid: int, invalid: int) -> None:
+        ensure_not_stopped()
+        await report_progress(
+            phase="checking_links",
+            total_resources=len(resources),
+            total_links=total,
+            checked_links=checked,
+            valid_links=valid,
+            invalid_links=invalid,
+            uncertain_links=max(0, checked - valid - invalid),
+            failed_records=len(failed_record_ids),
+            deletion_total=len(cleanup_ids),
+            deletion_checked=0,
+        )
+
+    async def validator_should_stop() -> bool:
+        return bool(should_stop is not None and should_stop())
+
+    if unique_urls:
+        results = await validator.check_multiple_links_with_progress(
+            unique_urls,
+            max_concurrent=5,
+            progress_callback=on_link_progress,
+            should_stop=validator_should_stop,
+        )
+        invalid_urls = {
+            str(result.get("url") or "").strip()
+            for result in results
+            if str(result.get("status") or "").strip().lower() == STATUS_INVALID
+        }
+        uncertain_urls = {
+            str(result.get("url") or "").strip()
+            for result in results
+            if str(result.get("status") or "").strip().lower() != STATUS_INVALID
+            and not bool(result.get("is_valid"))
+        }
+        invalid_resource_ids = set()
+        for resource_id, share_links in share_links_by_resource.items():
+            if share_links and {
+                str(link.share_url or "").strip() for link in share_links
+            }.issubset(invalid_urls):
+                invalid_resource_ids.add(resource_id)
+        cleanup_ids = sorted(failed_record_ids | invalid_resource_ids)
+
+    ensure_not_stopped()
     result: dict[str, Any] = {
+        "total_resources": len(resources),
+        "total_links": len(unique_urls),
         "checked_links": len(unique_urls),
+        "valid_links": max(0, len(unique_urls) - len(invalid_urls) - len(uncertain_urls)),
         "invalid_links": len(invalid_urls),
         "uncertain_links": len(uncertain_urls),
         "failed_records": len(failed_record_ids),
         "deleted_resources": 0,
         "skipped_resources": 0,
+        "deletion_total": len(cleanup_ids),
         "failures": [],
     }
-    for resource_id in cleanup_ids:
+    for index, resource_id in enumerate(cleanup_ids, start=1):
+        ensure_not_stopped()
         try:
             with session.begin_nested():
                 _ensure_learning_resources_not_processing(session, [resource_id])
@@ -2394,6 +2459,18 @@ async def cleanup_invalid_learning_resources(session: Session) -> dict[str, Any]
         except Exception as exc:
             result["skipped_resources"] += 1
             result["failures"].append({"resource_id": resource_id, "error": str(exc)})
+        await report_progress(
+            phase="deleting",
+            total_resources=len(resources),
+            total_links=len(unique_urls),
+            checked_links=len(unique_urls),
+            valid_links=int(result["valid_links"]),
+            invalid_links=len(invalid_urls),
+            uncertain_links=len(uncertain_urls),
+            failed_records=len(failed_record_ids),
+            deletion_total=len(cleanup_ids),
+            deletion_checked=index,
+        )
     session.flush()
     return result
 

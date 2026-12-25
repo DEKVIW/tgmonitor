@@ -18,7 +18,7 @@ import type {
   LearningImportPreview,
   LearningDuplicateCleanupResult,
   LearningDuplicateListResponse,
-  LearningInvalidCleanupResult,
+  LearningInvalidCleanupTask,
   LearningResourceDeleteResult,
   LearningResourceListResponse,
 } from '@/types/learningResources'
@@ -238,8 +238,23 @@ export const cleanupDuplicateLearningResources = async (
   return response.data
 }
 
-export const cleanupInvalidLearningResources = async (): Promise<LearningInvalidCleanupResult> => {
-  const response = await apiClient.post<LearningInvalidCleanupResult>('/admin/learning-resources/cleanup-invalid')
+export const startLearningInvalidCleanup = async (): Promise<LearningInvalidCleanupTask> => {
+  const response = await apiClient.post<LearningInvalidCleanupTask>('/admin/learning-resources/cleanup-invalid')
+  return response.data
+}
+
+export const getActiveLearningInvalidCleanup = async (): Promise<LearningInvalidCleanupTask> => {
+  const response = await apiClient.get<LearningInvalidCleanupTask>('/admin/learning-resources/cleanup-invalid/active', { suppressErrorToast: true })
+  return response.data
+}
+
+export const getLearningInvalidCleanupStatus = async (taskId: string): Promise<LearningInvalidCleanupTask> => {
+  const response = await apiClient.get<LearningInvalidCleanupTask>(`/admin/learning-resources/cleanup-invalid/tasks/${taskId}`, { suppressErrorToast: true })
+  return response.data
+}
+
+export const stopLearningInvalidCleanup = async (taskId: string): Promise<LearningInvalidCleanupTask> => {
+  const response = await apiClient.post<LearningInvalidCleanupTask>(`/admin/learning-resources/cleanup-invalid/tasks/${taskId}/stop`)
   return response.data
 }
 

@@ -177,14 +177,29 @@ class LearningDuplicateCleanupResponse(BaseModel):
     failures: list[dict[str, Any]] = Field(default_factory=list)
 
 
-class LearningInvalidCleanupResponse(BaseModel):
+class LearningInvalidCleanupTaskResponse(BaseModel):
+    task_id: str
+    status: str
+    progress: int = 0
+    current_phase: str = "queued"
+    total_resources: int = 0
+    total_links: int = 0
     checked_links: int = 0
+    valid_links: int = 0
     invalid_links: int = 0
     uncertain_links: int = 0
     failed_records: int = 0
     deleted_resources: int = 0
     skipped_resources: int = 0
+    deletion_total: int = 0
+    deletion_checked: int = 0
     failures: list[dict[str, Any]] = Field(default_factory=list)
+    failure_count: int = 0
+    error: str | None = None
+    started_at: str | None = None
+    updated_at: str | None = None
+    completed_at: str | None = None
+    reused_existing: bool = False
 
 
 class LearningDirectoryResponse(BaseModel):
