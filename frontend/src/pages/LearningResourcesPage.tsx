@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Alert, Button, DatePicker, Input, InputNumber, List, Modal, Popconfirm, Radio, Select, Space, Switch, Table, Tag, Tooltip, Typography, Upload, message } from 'antd'
-import { ArrowLeftOutlined, DeleteOutlined, EditOutlined, ExclamationCircleOutlined, FileSearchOutlined, FolderOpenOutlined, MinusCircleOutlined, PauseCircleOutlined, PlayCircleOutlined, PlusOutlined, ReloadOutlined, SyncOutlined, UploadOutlined } from '@ant-design/icons'
+import { Alert, Button, DatePicker, Dropdown, Input, InputNumber, List, Modal, Popconfirm, Radio, Select, Space, Switch, Table, Tag, Tooltip, Typography, Upload, message } from 'antd'
+import { ArrowLeftOutlined, ClearOutlined, DeleteOutlined, DownOutlined, EditOutlined, ExclamationCircleOutlined, FileSearchOutlined, FolderOpenOutlined, MinusCircleOutlined, PauseCircleOutlined, PlayCircleOutlined, PlusOutlined, ReloadOutlined, SyncOutlined, UploadOutlined } from '@ant-design/icons'
 import { useAuthStore } from '@/store/authStore'
 import type { Dayjs } from 'dayjs'
 import {
   deleteAllImportedLearningResources,
   cleanupDuplicateLearningResources,
+  cleanupInvalidLearningResources,
   deleteLearningAutomationTask,
   deleteLearningResource,
   getDuplicateLearningResources,
@@ -179,6 +180,7 @@ const LearningResourcesPage = () => {
   const [editingId, setEditingId] = useState<number | null>(null)
   const [editDraft, setEditDraft] = useState({ display_title: '', category: '', tags: '', share_url: '' })
   const [deletingAll, setDeletingAll] = useState(false)
+  const [invalidCleanupLoading, setInvalidCleanupLoading] = useState(false)
   const [importPreview, setImportPreview] = useState<LearningImportPreview | null>(null)
   const [importMode, setImportMode] = useState<'direct' | 'transfer' | 'collect'>('direct')
   const [importAccountId, setImportAccountId] = useState<number | undefined>(undefined)
@@ -727,6 +729,45 @@ const LearningResourcesPage = () => {
     }
   }
 
+  const confirmDeleteAllImported = () => {
+    Modal.confirm({
+      title: '删除全部手动导入资料？',
+      content: '将永久删除项目中的手动导入记录、链接、转存任务和导入记录，不删除 Telegram 原消息或网盘远端文件。',
+      okText: '确认删除',
+      cancelText: '取消',
+      okButtonProps: { danger: true },
+      onOk: () => handleDeleteAllImported(),
+    })
+  }
+
+  const confirmCleanupInvalid = () => {
+    Modal.confirm({
+      title: '清理失效和分享失败资料？',
+      content: '系统会实时检测当前公开分享，只删除明确失效或明确分享失败的系统记录；网络异常、限流和仍在处理中的资料会保留。此操作不删除网盘远端文件。',
+      okText: '开始清理',
+      cancelText: '取消',
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        setInvalidCleanupLoading(true)
+        try {
+          const result = await cleanupInvalidLearningResources()
+          const skippedMessage = result.skipped_resources > 0 ? `，${result.skipped_resources} 条因仍在处理或异常保留` : ''
+          const uncertainMessage = result.uncertain_links > 0 ? `，${result.uncertain_links} 条链接未能确认` : ''
+          if (result.deleted_resources > 0) {
+            message.success(`已清理 ${result.deleted_resources} 条失效/失败资料${skippedMessage}${uncertainMessage}`)
+          } else {
+            message.info(`没有需要清理的资料${uncertainMessage}`)
+          }
+          await refreshFirstPage()
+        } catch (cleanupError: unknown) {
+          message.error(getRequestErrorMessage(cleanupError, '清理失效资料失败'))
+        } finally {
+          setInvalidCleanupLoading(false)
+        }
+      },
+    })
+  }
+
   const handleRetry = async (item: LearningResource) => {
     setMaintenanceBusyId(item.id)
     try {
@@ -747,6 +788,19 @@ const LearningResourcesPage = () => {
       label: category.name + ' ' + category.resource_count,
     })),
   ]
+
+  const batchOperationItems = [
+    { key: 'duplicates', icon: <FileSearchOutlined />, label: '查找重复资料' },
+    { type: 'divider' as const },
+    { key: 'cleanup-invalid', icon: <ClearOutlined />, label: '清理失效/失败资料', danger: true, disabled: invalidCleanupLoading },
+    { key: 'delete-imported', icon: <DeleteOutlined />, label: '删除全部导入', danger: true, disabled: deletingAll },
+  ]
+
+  const handleBatchOperation = ({ key }: { key: string }) => {
+    if (key === 'duplicates') void handleFindDuplicates()
+    if (key === 'cleanup-invalid') confirmCleanupInvalid()
+    if (key === 'delete-imported') confirmDeleteAllImported()
+  }
 
   return (
     <div className="learning-resources-page">
@@ -1029,7 +1083,7 @@ const LearningResourcesPage = () => {
               </button>
             ))}
           </div>
-          <Space>
+          <Space className="learning-sheet-toolbar-actions">
             <Input.Search value={search} onChange={(event) => { setSearch(event.target.value); setPage(1) }} placeholder="搜索资源标题" allowClear style={{ width: 250 }} />
             <Tooltip title="刷新资料">
               <Button
@@ -1040,18 +1094,10 @@ const LearningResourcesPage = () => {
                 onClick={() => void refreshFirstPage()}
               />
             </Tooltip>
-            {isAdmin ? <Button icon={<FileSearchOutlined />} onClick={() => void handleFindDuplicates()}>查找重复资料</Button> : null}
             {isAdmin ? (
-              <Popconfirm
-                title="删除全部手动导入资料？"
-                description="将永久删除项目中的手动导入记录、链接、转存任务和导入记录，不删除 Telegram 原消息或网盘远端文件。"
-                okText="确认删除"
-                cancelText="取消"
-                okButtonProps={{ danger: true }}
-                onConfirm={() => void handleDeleteAllImported()}
-              >
-                <Button danger loading={deletingAll} icon={<DeleteOutlined />}>删除全部导入</Button>
-              </Popconfirm>
+              <Dropdown menu={{ items: batchOperationItems, onClick: handleBatchOperation }} placement="bottomRight" trigger={['click']}>
+                <Button icon={<DownOutlined />} loading={deletingAll || invalidCleanupLoading}>批量操作</Button>
+              </Dropdown>
             ) : null}
           </Space>
         </div>

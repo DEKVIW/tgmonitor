@@ -35,6 +35,7 @@ from app.schemas.learning_resources import (
     LearningDuplicateCleanupRequest,
     LearningDuplicateCleanupResponse,
     LearningDuplicateListResponse,
+    LearningInvalidCleanupResponse,
     LearningResourceListResponse,
     LearningResourceResponse,
     LearningResourceUpdateRequest,
@@ -44,6 +45,7 @@ from app.services.learning_resources import (
     count_admin_learning_items,
     count_public_learning_resources,
     cleanup_duplicate_learning_resources,
+    cleanup_invalid_learning_resources,
     delete_all_imported_learning_resources,
     delete_learning_resource,
     list_duplicate_learning_resources,
@@ -627,6 +629,25 @@ async def cleanup_duplicate_learning_resources_api(
         )
         db.commit()
         return LearningDuplicateCleanupResponse(**result)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@router.post(
+    "/api/admin/learning-resources/cleanup-invalid",
+    response_model=LearningInvalidCleanupResponse,
+    summary="清理失效和分享失败的学习资料",
+)
+async def cleanup_invalid_learning_resources_api(
+    db: Session = Depends(get_db),
+    current_user: dict[str, Any] = Depends(get_admin_user),
+) -> LearningInvalidCleanupResponse:
+    del current_user
+    try:
+        result = await cleanup_invalid_learning_resources(db)
+        db.commit()
+        return LearningInvalidCleanupResponse(**result)
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc

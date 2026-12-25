@@ -41,6 +41,8 @@ from app.services.pan_transfer.common import normalize_relative_path, sanitize_p
 from app.services.pan_transfer.constants import normalize_transfer_platform
 from app.services.link_check.constants import PLATFORM_QUARK
 from app.services.link_check.parser import detect_platform_from_url, is_http_url, normalize_candidate_url
+from app.services.link_check.result import STATUS_INVALID
+from app.services.link_check.validator import LinkValidator
 from app.services.pan_transfer.queue import get_learning_resource_jobs_for_batch_item, refresh_pan_transfer_batch_summary
 from app.services.pan_transfer.providers import decrypt_account_credential, get_pan_transfer_provider
 from app.utils.channel_utils import normalize_channel_username
@@ -2302,6 +2304,90 @@ async def cleanup_duplicate_learning_resources(
                     remote_result = await _delete_learning_remote_targets(session, resource_ids=[resource_id])
                     for key in ("remote_deleted", "remote_already_missing", "remote_recycle_bin_cleared"):
                         result[key] += int(remote_result.get(key, 0))
+                local_result = _delete_learning_resources_by_ids(session, [resource_id])
+                result["deleted_resources"] += int(local_result["deleted_resources"])
+                session.flush()
+        except Exception as exc:
+            result["skipped_resources"] += 1
+            result["failures"].append({"resource_id": resource_id, "error": str(exc)})
+    session.flush()
+    return result
+
+
+async def cleanup_invalid_learning_resources(session: Session) -> dict[str, Any]:
+    """Remove records with explicit invalid shares or confirmed share failures."""
+    ensure_runtime_storage_tables()
+    resources = (
+        session.query(LearningResourceItem)
+        .filter(LearningResourceItem.status.in_([LEARNING_STATUS_FAILED, LEARNING_STATUS_PUBLISHED]))
+        .all()
+    )
+    resource_ids = [int(resource.id) for resource in resources]
+    links = (
+        session.query(LearningResourceLink)
+        .filter(LearningResourceLink.resource_id.in_(resource_ids))
+        .all()
+        if resource_ids
+        else []
+    )
+    links_by_resource: dict[int, list[LearningResourceLink]] = {}
+    for link in links:
+        links_by_resource.setdefault(int(link.resource_id), []).append(link)
+
+    share_links_by_resource: dict[int, list[LearningResourceLink]] = {}
+    urls: list[str] = []
+    failed_record_ids: set[int] = set()
+    for resource in resources:
+        resource_id = int(resource.id)
+        share_links = [
+            link
+            for link in links_by_resource.get(resource_id, [])
+            if bool(link.is_primary)
+            and bool(link.is_enabled)
+            and str(link.status or "").strip().lower() == "published"
+            and str(link.share_url or "").strip()
+        ]
+        share_links_by_resource[resource_id] = share_links
+        if not share_links:
+            failed_record_ids.add(resource_id)
+            continue
+        urls.extend(str(link.share_url or "").strip() for link in share_links)
+
+    unique_urls = list(dict.fromkeys(urls))
+    validator = LinkValidator(use_history=False, enable_inflight=True)
+    results = await validator.check_multiple_links(unique_urls, max_concurrent=5) if unique_urls else []
+    invalid_urls = {
+        str(result.get("url") or "").strip()
+        for result in results
+        if str(result.get("status") or "").strip().lower() == STATUS_INVALID
+    }
+    uncertain_urls = {
+        str(result.get("url") or "").strip()
+        for result in results
+        if str(result.get("status") or "").strip().lower() != STATUS_INVALID
+        and not bool(result.get("is_valid"))
+    }
+    invalid_resource_ids: set[int] = set()
+    for resource_id, share_links in share_links_by_resource.items():
+        if share_links and {
+            str(link.share_url or "").strip() for link in share_links
+        }.issubset(invalid_urls):
+            invalid_resource_ids.add(resource_id)
+
+    cleanup_ids = sorted(failed_record_ids | invalid_resource_ids)
+    result: dict[str, Any] = {
+        "checked_links": len(unique_urls),
+        "invalid_links": len(invalid_urls),
+        "uncertain_links": len(uncertain_urls),
+        "failed_records": len(failed_record_ids),
+        "deleted_resources": 0,
+        "skipped_resources": 0,
+        "failures": [],
+    }
+    for resource_id in cleanup_ids:
+        try:
+            with session.begin_nested():
+                _ensure_learning_resources_not_processing(session, [resource_id])
                 local_result = _delete_learning_resources_by_ids(session, [resource_id])
                 result["deleted_resources"] += int(local_result["deleted_resources"])
                 session.flush()

@@ -169,6 +169,10 @@
   border-bottom: 1px solid var(--surface-border);
 }
 
+.learning-sheet-toolbar-actions {
+  flex: 0 0 auto;
+}
+
 .learning-sheet-tabs {
   display: flex;
   min-width: 0;
@@ -600,6 +604,11 @@
   .learning-sheet-toolbar .ant-input-search {
     width: 100% !important;
     margin-top: 12px;
+  }
+
+  .learning-sheet-toolbar-actions {
+    width: 100%;
+    justify-content: flex-end;
   }
 
   .learning-sheet-tabs {

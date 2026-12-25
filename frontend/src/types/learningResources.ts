@@ -132,6 +132,16 @@ export interface LearningDuplicateCleanupResult {
   failures: Array<{ resource_id?: number; error: string }>
 }
 
+export interface LearningInvalidCleanupResult {
+  checked_links: number
+  invalid_links: number
+  uncertain_links: number
+  failed_records: number
+  deleted_resources: number
+  skipped_resources: number
+  failures: Array<{ resource_id?: number; error: string }>
+}
+
 export interface LearningDirectory {
   id: string
   name: string

@@ -18,6 +18,7 @@ import type {
   LearningImportPreview,
   LearningDuplicateCleanupResult,
   LearningDuplicateListResponse,
+  LearningInvalidCleanupResult,
   LearningResourceDeleteResult,
   LearningResourceListResponse,
 } from '@/types/learningResources'
@@ -234,6 +235,11 @@ export const cleanupDuplicateLearningResources = async (
   const response = await apiClient.post<LearningDuplicateCleanupResult>('/admin/learning-resources/duplicates/cleanup', {
     delete_remote_resources: deleteRemoteResources,
   })
+  return response.data
+}
+
+export const cleanupInvalidLearningResources = async (): Promise<LearningInvalidCleanupResult> => {
+  const response = await apiClient.post<LearningInvalidCleanupResult>('/admin/learning-resources/cleanup-invalid')
   return response.data
 }
 
